@@ -79,6 +79,37 @@ done
 sudo -u "${REAL_USER}" /usr/bin/osascript -l JavaScript - "${REAL_HOME}" <<'JXA'
 ObjC.import('Foundation');
 
+function mergeFeatures(txt) {
+  // Mask comments without moving offsets or interpreting comment markers in strings.
+  var clean = txt.replace(/^\uFEFF/, " ").replace(/"(?:\\.|[^"\\])*"|\/\/[^\r\n]*|\/\*[\s\S]*?\*\//g, function(token) {
+    return token[0] === '"' ? token : token.replace(/[^\r\n]/g, " ");
+  }).replace(/"(?:\\.|[^"\\])*"|,(?=\s*[}\]])/g, function(t) { return t === "," ? " " : t; });
+  var obj = JSON.parse(clean);
+  if (!obj || Array.isArray(obj) || typeof obj !== "object") throw Error("Expected object");
+  var key = "disable-features";
+  if (!Object.prototype.hasOwnProperty.call(obj, key)) {
+    var pos = clean.indexOf("{") + 1;
+    return txt.slice(0, pos) + '\n\t"disable-features": "SkiaGraphite"' +
+      (Object.keys(obj).length ? "," : "") + txt.slice(pos);
+  }
+  var value = obj[key];
+  if (typeof value !== "string") throw Error("Expected string");
+  if (value.split(",").some(function(x) { return x.trim() === "SkiaGraphite"; })) return txt;
+  var matches = 0;
+  var offset = -1;
+  clean.replace(/"(?:\\.|[^"\\])*"/g, function(token, i) {
+    if (JSON.parse(token) === key && /^\s*:/.test(clean.slice(i + token.length))) {
+      matches++;
+      var start = i + token.length + clean.slice(i + token.length).match(/^\s*:\s*/)[0].length;
+      var str = clean.slice(start).match(/^"(?:\\.|[^"\\])*"/);
+      if (str && JSON.parse(str[0]) === value) offset = start + str[0].length - 1;
+    }
+    return token;
+  });
+  if (matches !== 1 || offset < 0) throw Error("Ambiguous setting");
+  return txt.slice(0, offset) + (value.trim() ? "," : "") + "SkiaGraphite" + txt.slice(offset);
+}
+
 function run(argv) {
   var home = argv[0];
   var fm = $.NSFileManager.defaultManager;
@@ -119,17 +150,13 @@ function run(argv) {
     var vraw = $.NSString.stringWithContentsOfFileEncodingError(vscodeArgv, $.NSUTF8StringEncoding, null);
     if (vraw) {
       var txt = ObjC.unwrap(vraw);
-      if (txt.indexOf("SkiaGraphite") === -1) {
-        var idx = txt.lastIndexOf("}");
-        if (idx > 0) {
-          var prefix = txt.slice(0, idx).replace(/\s+$/, "");
-          var needsComma = !prefix.endsWith("{") && !prefix.endsWith(",");
-          var updated = prefix + (needsComma ? "," : "") + '\n\t"disable-features": "SkiaGraphite"\n}\n';
-          $(updated).writeToFileAtomicallyEncodingError(vscodeArgv, true, $.NSUTF8StringEncoding, null);
-          console.log("  ✅ 已为 VSCode (~/.vscode/argv.json) 添加 disable-features: SkiaGraphite。");
+      try {
+        var updated = mergeFeatures(txt);
+        if (updated !== txt && !$(updated).writeToFileAtomicallyEncodingError(vscodeArgv, true, $.NSUTF8StringEncoding, null)) {
+          throw Error("Write failed");
         }
-      } else {
-        console.log("  ✅ VSCode 已包含 SkiaGraphite 禁用项，无需重复修改。");
+      } catch (err) {
+        console.log("⚠️ 跳过 VS Code argv.json，请手动检查配置。");
       }
     }
   }

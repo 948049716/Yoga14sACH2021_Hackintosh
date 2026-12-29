@@ -41,9 +41,8 @@ trap cleanup EXIT
 # 1. 自动识别当前启动磁盘对应的 EFI 分区 (ESP)
 diskutil info -plist / > "${TMP_WORK}/root_info.plist"
 diskutil list -plist > "${TMP_WORK}/all_disks.plist"
-diskutil list -plist internal > "${TMP_WORK}/internal_disks.plist"
 
-ESP_DEV="$(/usr/bin/osascript -l JavaScript - "${TMP_WORK}/root_info.plist" "${TMP_WORK}/all_disks.plist" "${TMP_WORK}/internal_disks.plist" <<'JXA'
+ESP_DEV="$(/usr/bin/osascript -l JavaScript - "${TMP_WORK}/root_info.plist" "${TMP_WORK}/all_disks.plist" <<'JXA'
 ObjC.import('Foundation');
 
 function dictFromPlist(path) {
@@ -61,7 +60,7 @@ function findEfiOnWholeDisk(listObj, targetDisk) {
   var all = listObj.AllDisksAndPartitions || [];
   for (var i = 0; i < all.length; i++) {
     var entry = all[i];
-    if (entry.DeviceIdentifier === targetDisk || !targetDisk) {
+    if (entry.DeviceIdentifier === targetDisk) {
       var parts = entry.Partitions || [];
       for (var j = 0; j < parts.length; j++) {
         if (parts[j].Content === "EFI" && parts[j].DeviceIdentifier) {
@@ -78,7 +77,7 @@ function findPhysicalWholeFromContainers(listObj, containerDisk) {
   var all = listObj.AllDisksAndPartitions || [];
   for (var i = 0; i < all.length; i++) {
     var entry = all[i];
-    if (entry.DeviceIdentifier === containerDisk && Array.isArray(entry.APFSPhysicalStores) && entry.APFSPhysicalStores.length > 0) {
+    if (entry.DeviceIdentifier === containerDisk && Array.isArray(entry.APFSPhysicalStores) && entry.APFSPhysicalStores.length === 1) {
       var s0 = entry.APFSPhysicalStores[0];
       return wholeDiskOf(s0.DeviceIdentifier || s0.APFSPhysicalStore);
     }
@@ -89,10 +88,9 @@ function findPhysicalWholeFromContainers(listObj, containerDisk) {
 function run(argv) {
   var rootInfo = dictFromPlist(argv[0]);
   var allDisks = dictFromPlist(argv[1]);
-  var internalDisks = dictFromPlist(argv[2]);
   var physWhole = "";
 
-  if (Array.isArray(rootInfo.APFSPhysicalStores) && rootInfo.APFSPhysicalStores.length > 0) {
+  if (Array.isArray(rootInfo.APFSPhysicalStores) && rootInfo.APFSPhysicalStores.length === 1) {
     var store0 = rootInfo.APFSPhysicalStores[0];
     physWhole = wholeDiskOf(store0.APFSPhysicalStore || store0.DeviceIdentifier);
   }
@@ -100,29 +98,33 @@ function run(argv) {
     physWhole = findPhysicalWholeFromContainers(allDisks, rootInfo.ParentWholeDisk) || wholeDiskOf(rootInfo.ParentWholeDisk);
   }
 
-  var esp = physWhole ? findEfiOnWholeDisk(allDisks, physWhole) : "";
-  if (!esp) {
-    esp = findEfiOnWholeDisk(internalDisks, "");
-  }
-  return esp;
+  return physWhole ? findEfiOnWholeDisk(allDisks, physWhole) : "";
 }
 JXA
 )"
 
 if [[ -z "${ESP_DEV}" ]]; then
   echo ""
-  echo "⚠️ 未能自动定位内置磁盘的 EFI 分区，当前磁盘列表如下："
+  echo "⚠️ 未能自动定位系统盘的 EFI 分区，当前磁盘列表如下："
   diskutil list
   read -r -p "请手动输入 EFI 分区代号（例如 disk0s1）: " ESP_DEV
 fi
 ESP_DEV="${ESP_DEV#/dev/}"
 
-if [[ -z "${ESP_DEV}" ]]; then
+if [[ ! "$ESP_DEV" =~ ^disk[0-9]+s[0-9]+$ ]]; then
   echo "❌ 未指定有效的 EFI 分区代号，已退出。"
   exit 1
 fi
 
 echo ""
+check_esp() {
+  diskutil info -plist "/dev/$ESP_DEV" > "$TMP_WORK/esp_info.plist"
+  if [[ "$(/usr/libexec/PlistBuddy -c 'Print :Content' "$TMP_WORK/esp_info.plist")" != EFI ]]; then
+    echo "目标不是 EFI 分区，已中止。"
+    exit 1
+  fi
+}
+check_esp
 echo "🔍 检测到目标 EFI 引导分区: /dev/${ESP_DEV}"
 read -r -p "确认备份原 EFI 并将新版引导写入 /dev/${ESP_DEV} 吗？[Y/n]: " CONFIRM_ESP
 CONFIRM_ESP="${CONFIRM_ESP:-Y}"
@@ -135,7 +137,7 @@ fi
 echo ""
 echo "▶ [1/4] 正在挂载 /dev/${ESP_DEV}..."
 sudo diskutil mount "/dev/${ESP_DEV}" >/dev/null
-diskutil info -plist "/dev/${ESP_DEV}" > "${TMP_WORK}/esp_info.plist"
+check_esp
 MOUNT_POINT="$(/usr/libexec/PlistBuddy -c "Print :MountPoint" "${TMP_WORK}/esp_info.plist" 2>/dev/null || true)"
 
 if [[ -z "${MOUNT_POINT}" ]] || ! sudo test -d "${MOUNT_POINT}"; then
@@ -150,7 +152,7 @@ echo "▶ [2/4] 正在备份电脑原有 EFI..."
 BACKUP_DIR="${REAL_HOME}/Desktop/EFI_Backup_$(date +%Y%m%d_%H%M%S)"
 OLD_CFG=""
 if sudo test -d "${MOUNT_POINT}/EFI"; then
-  mkdir -p "${BACKUP_DIR}"
+  mkdir "${BACKUP_DIR}"
   sudo cp -R "${MOUNT_POINT}/EFI" "${BACKUP_DIR}/EFI"
   sudo chown -R "${REAL_USER}:staff" "${BACKUP_DIR}"
   if [[ ! -d "${BACKUP_DIR}/EFI" ]]; then
@@ -159,6 +161,9 @@ if sudo test -d "${MOUNT_POINT}/EFI"; then
   fi
   if [[ -f "${BACKUP_DIR}/EFI/OC/config.plist" ]]; then
     OLD_CFG="${BACKUP_DIR}/EFI/OC/config.plist"
+  elif [[ -d "$BACKUP_DIR/EFI/OC" ]]; then
+    echo "原 OC 目录缺少 config.plist，已中止更新。"
+    exit 1
   fi
   echo "  ✅ 原 EFI 已完整备份至桌面: ${BACKUP_DIR}/EFI"
   echo "     （建议顺手将此备份文件夹也复制一份到 FAT32 U 盘做应急引导备份）"
@@ -173,32 +178,25 @@ STAGE_EFI="${TMP_WORK}/StageEFI"
 cp -R "${SRC_EFI}" "${STAGE_EFI}"
 STAGE_CFG="${STAGE_EFI}/OC/config.plist"
 
-if [[ -n "${OLD_CFG}" && -f "${OLD_CFG}" ]] && /usr/bin/plutil -lint "${OLD_CFG}" >/dev/null 2>&1; then
-  MIGRATED_KEYS=()
-  for KEY in SystemProductName SystemSerialNumber MLB SystemUUID; do
-    OLD_VAL="$(/usr/libexec/PlistBuddy -c "Print :PlatformInfo:Generic:${KEY}" "${OLD_CFG}" 2>/dev/null || true)"
-    NEW_VAL="$(/usr/libexec/PlistBuddy -c "Print :PlatformInfo:Generic:${KEY}" "${STAGE_CFG}" 2>/dev/null || true)"
-    if [[ -n "${OLD_VAL}" && "${OLD_VAL}" != "${NEW_VAL}" ]]; then
-      /usr/libexec/PlistBuddy -c "Set :PlatformInfo:Generic:${KEY} '${OLD_VAL}'" "${STAGE_CFG}"
-      MIGRATED_KEYS+=("${KEY}")
+if [[ -n "$OLD_CFG" ]]; then
+  /usr/bin/plutil -lint "$OLD_CFG" >/dev/null
+  for key in SystemProductName SystemSerialNumber MLB SystemUUID ROM; do
+    path="PlatformInfo.Generic.$key"
+    kind=string
+    if [[ "$key" == ROM ]]; then kind=data; fi
+    value="$(/usr/bin/plutil -extract "$path" raw -expect "$kind" -o - "$OLD_CFG")"
+    if [[ -z "$value" ]]; then
+      echo "原配置 $key 为空，已停止更新。"
+      exit 1
+    fi
+    /usr/bin/plutil -replace "$path" "-$kind" "$value" "$STAGE_CFG"
+    actual="$(/usr/bin/plutil -extract "$path" raw -expect "$kind" -o - "$STAGE_CFG")"
+    if [[ "$actual" != "$value" ]]; then
+      echo "$key 迁移校验失败，已停止更新。"
+      exit 1
     fi
   done
-
-  OLD_ROM_B64="$(/usr/bin/plutil -extract PlatformInfo.Generic.ROM raw -o - "${OLD_CFG}" 2>/dev/null || true)"
-  NEW_ROM_B64="$(/usr/bin/plutil -extract PlatformInfo.Generic.ROM raw -o - "${STAGE_CFG}" 2>/dev/null || true)"
-  if [[ -n "${OLD_ROM_B64}" && "${OLD_ROM_B64}" != "${NEW_ROM_B64}" ]]; then
-    printf "%s" "${OLD_ROM_B64}" | /usr/bin/base64 -D > "${TMP_WORK}/old_rom.bin"
-    if [[ -s "${TMP_WORK}/old_rom.bin" ]]; then
-      /usr/libexec/PlistBuddy -c "Import :PlatformInfo:Generic:ROM '${TMP_WORK}/old_rom.bin'" "${STAGE_CFG}"
-      MIGRATED_KEYS+=("ROM")
-    fi
-  fi
-
-  if [[ ${#MIGRATED_KEYS[@]} -gt 0 ]]; then
-    echo "  ✅ 已自动从原机继承三码字段 (${MIGRATED_KEYS[*]})，确保已登录的 Apple ID / iCloud 不掉线！"
-  else
-    echo "  ✅ 原机三码与仓库一致，已完整保留。"
-  fi
+  echo "  ✅ 已核对原机五项身份信息。"
 else
   echo "  ℹ️ 未检测到旧版 config.plist，已使用当前配置中的三码。"
 fi
@@ -215,11 +213,39 @@ if sudo test -d "${MOUNT_POINT}/EFI/Microsoft"; then
   echo "  🛡️ 检测到 Windows 双系统引导目录 (EFI/Microsoft)，已安全保留！"
 fi
 
-sudo rm -rf "${MOUNT_POINT}/EFI/BOOT" "${MOUNT_POINT}/EFI/OC"
-sudo cp -R "${STAGE_EFI}/BOOT" "${MOUNT_POINT}/EFI/BOOT"
-sudo cp -R "${STAGE_EFI}/OC" "${MOUNT_POINT}/EFI/OC"
-sudo dot_clean -m "${MOUNT_POINT}/EFI/BOOT" "${MOUNT_POINT}/EFI/OC" 2>/dev/null || true
-
+# 在同一分区完成复制和逐文件校验，再用重命名切换。
+dest="$MOUNT_POINT/EFI"
+txn="$(sudo mktemp -d "$dest/update.XXXXXXXX")"
+switching=no
+rollback() {
+  trap '' INT TERM HUP
+  local dir
+  if [[ "$switching" == yes ]]; then
+    for dir in OC BOOT; do
+      if ! sudo test -d "$txn/$dir"; then
+        sudo mv "$dest/$dir" "$txn/$dir" || return 1
+      fi
+      if sudo test -d "$txn/old-$dir"; then
+        sudo mv "$txn/old-$dir" "$dest/$dir" || return 1
+      fi
+    done
+  fi
+  sudo rm -rf "$txn"
+}
+trap 'rollback || echo "恢复失败，请勿重启！请检查 $txn 和 $BACKUP_DIR"; cleanup' EXIT
+trap 'exit 1' INT TERM HUP
+for dir in BOOT OC; do
+  sudo cp -RX "$STAGE_EFI/$dir" "$txn/$dir"
+  sudo diff -qr "$STAGE_EFI/$dir" "$txn/$dir"
+done
+sync
+switching=yes
+for dir in BOOT OC; do
+  if sudo test -e "$dest/$dir"; then
+    sudo mv "$dest/$dir" "$txn/old-$dir"
+  fi
+  sudo mv "$txn/$dir" "$dest/$dir"
+done
 # 写入后二次校验磁盘上的关键文件
 if ! sudo test -f "${MOUNT_POINT}/EFI/BOOT/BOOTx64.efi" || ! sudo test -f "${MOUNT_POINT}/EFI/OC/OpenCore.efi"; then
   echo "❌ 写入校验异常！请勿重启，可用桌面备份 ${BACKUP_DIR}/EFI 恢复。"
@@ -227,6 +253,10 @@ if ! sudo test -f "${MOUNT_POINT}/EFI/BOOT/BOOTx64.efi" || ! sudo test -f "${MOU
 fi
 sudo /usr/bin/plutil -lint "${MOUNT_POINT}/EFI/OC/config.plist" >/dev/null
 sync
+switching=no
+trap cleanup EXIT
+trap - INT TERM HUP
+sudo rm -rf "$txn"
 sudo diskutil unmount "/dev/${ESP_DEV}" >/dev/null || true
 echo "  ✅ 新版 OpenCore 1.0.8 引导与驱动已安全写入并卸载 EFI 分区！"
 
